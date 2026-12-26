@@ -7,16 +7,19 @@ import pandas as pd
 import streamlit as st
 
 st.set_page_config(page_title="Attendance Payroll (Keka Style)", layout="wide")
+
+# Security Login (Password badalne ke liye neeche RDPS@2026 badal dein)
 if not st.session_state.get("auth_ok"):
     st.title("🔒 RDPS Attendance Portal")
     pwd = st.text_input("Password dalein:", type="password")
     if st.button("Login", type="primary"):
-        if pwd == "Indore@123":  # Apna pasand ka password yahan badal sakte hain
+        if pwd == "RDPS@2026":
             st.session_state.auth_ok = True
             st.rerun()
         else:
             st.error("Galat password!")
     st.stop()
+
 # Pehle se save ki gayi Sequence mapping (Emp ID -> kram sankhya)
 SEQ_MAP = {
     "101":1, "240004":2, "52629":3, "110":4, "124":5, "134":6, "365":7, "384":8, "494":9, "233003":10, "156":11, "242012":12,
@@ -181,7 +184,6 @@ def parse_day(val, rule, is_last_day=False, late_hd_mins=45):
         if sm is not None and im is not None:
             late_diff = im - sm
             if late_diff > late_hd_mins:
-                is_late = True
                 is_late_hd = True
             elif late_diff > int(rule["Grace (Min)"]):
                 is_late = True
@@ -189,23 +191,23 @@ def parse_day(val, rule, is_last_day=False, late_hd_mins=45):
     if (in_t != "-") != (out_t != "-"):
         if is_last_day or allow_single:
             if is_late_hd:
-                return in_t, out_t, "HD", True, "Late >45m (HD)"
+                return in_t, out_t, "HD", False, f"Late >{late_hd_mins}m (HD)"
             return in_t, out_t, ("Late" if is_late else "P"), is_late, "OK"
         mp_rule = rule["Miss Punch Rule"] if rule else "Half Day"
         st_code = "P" if mp_rule == "Present" else ("A" if mp_rule == "Absent" else "HD")
         if st_code == "P" and is_late_hd:
-            return in_t, out_t, "HD", True, "Late >45m (HD)"
+            return in_t, out_t, "HD", False, f"Late >{late_hd_mins}m (HD)"
         if st_code == "P" and is_late:
             st_code = "Late"
-        return in_t, out_t, st_code, (is_late if st_code != "A" else False), "Single Punch"
+        return in_t, out_t, st_code, (is_late if st_code == "Late" else False), "Single Punch"
 
     if is_late_hd:
-        return in_t, out_t, "HD", True, "Late >45m (HD)"
+        return in_t, out_t, "HD", False, f"Late >{late_hd_mins}m (HD)"
 
     if m_hrs and rule:
         hrs = int(m_hrs.group(1)) + int(m_hrs.group(2)) / 60.0
         if hrs < float(rule["Half Day (< Hrs)"]):
-            return in_t, out_t, "HD", is_late, "Short Hrs (HD)"
+            return in_t, out_t, "HD", False, "Short Hrs (HD)"
 
     return in_t, out_t, ("Late" if is_late else "P"), is_late, "OK"
 
@@ -314,6 +316,22 @@ def build_single_3row_df(emp, short_dates):
         rows.append(pr)
     return pd.DataFrame(rows)
 
+def build_full_3row_preview_df(emp_list, short_dates):
+    rows = []
+    for emp in emp_list:
+        for lbl, key in [("In", "in"), ("Out", "out"), ("Status", "status")]:
+            pr = {
+                "Emp ID": emp["Emp ID"] if lbl == "In" else "",
+                "Emp Name": emp["Emp Name"] if lbl == "In" else "",
+                "Shift": emp["Shift"] if lbl == "In" else "",
+                "Type": lbl,
+            }
+            for sd, v in zip(short_dates, emp[key]):
+                pr[sd] = v
+            pr["Summary"] = emp["row_summary"][lbl]
+            rows.append(pr)
+    return pd.DataFrame(rows)
+
 # ---------------------------------------------------------
 # Header & File Upload
 # ---------------------------------------------------------
@@ -381,9 +399,9 @@ st.markdown("---")
 if st.session_state.step == 1:
     st.subheader("1️⃣ Shift timing aur late/half-day rules set karein")
     st.caption(
-        f"ℹ️ Default **Grace = 10 min** set hai. **{late_hd_mins} min se zyada late** hone par **HD (Half Day)** lagega. "
-        f"**Security, Housekeeping aur Transport** ka Late count band hai, aur **Transport** ka Single Punch allowed hai. "
-        f"Last day (**{last_date_col}**) ka Single Punch bhi ignore hoga."
+        f"ℹ️ Default **Grace = 10 min** set hai. **{late_hd_mins} min se zyada late** hone par **HD (Half Day)** lagega "
+        f"(aur wo Late count me dobara nahi gina jayega). **Security, Housekeeping aur Transport** ka Late count band hai, "
+        f"aur **Transport** ka Single Punch allowed hai. Last day (**{last_date_col}**) ka Single Punch bhi ignore hoga."
     )
     edited_rules = st.data_editor(
         st.session_state.shift_rules,
@@ -424,12 +442,10 @@ for _, r in df_raw.dropna(subset=["Emp Name"]).iterrows():
             r.get(d_col), rule, is_last_day=(d_col == last_date_col), late_hd_mins=int(late_hd_mins)
         )
         status = orig_st
-        is_late = orig_late
 
         ov_key = f"{eid}|{d_col}"
         if ov_key in st.session_state.overrides and orig_st != "WO":
             status = st.session_state.overrides[ov_key]
-            is_late = (status == "Late")
             reason = f"Saved ({orig_st} → {status})"
             if status != orig_st:
                 saved_changes.append({"Emp ID": eid, "Emp Name": ename, "Date": sd, "Old": orig_st, "New": status})
@@ -455,14 +471,16 @@ for _, r in df_raw.dropna(subset=["Emp Name"]).iterrows():
             curr_streak = 0
             if reason == "Single Punch":
                 sp_hd_cnt += 1
-            elif reason == "Late >45m (HD)":
+            elif "Late >" in reason:
                 late_hd_cnt += 1
+        elif status == "Late":
+            # FIXED: Late sirf tabhi count hoga jab final status sach me "Late" ho (HD me double-count nahi hoga)
+            l_cnt += 1
+            p_cnt += 1
+            curr_streak = 0
         else:
             p_cnt += 1
             curr_streak = 0
-
-        if is_late:
-            l_cnt += 1
 
     total_absent = a_cnt + (hd_cnt * 0.5)
     is_flagged = max_consec_abs >= int(consec_abs_limit)
@@ -490,7 +508,7 @@ if st.session_state.step == 2:
     st.subheader(f"2️⃣ Issue wale karmchari ({len(flagged_emps)} log) — Ek-ek select karke edit & save karein")
     show_all = st.checkbox("Baaki issue wale log bhi dikhayein (Single Punch / HD / Absent)", value=False)
     queue_emps = (
-        [e for e in employees if any(x in ["Single Punch", "Late >45m (HD)", "Short Hrs (HD)", "Absent"] for x in e["reasons"]) or e["saved_changes"]]
+        [e for e in employees if any(x in ["Single Punch", "Short Hrs (HD)", "Absent"] or "Late >" in x for x in e["reasons"]) or e["saved_changes"]]
         if show_all else flagged_emps
     )
 
@@ -504,7 +522,7 @@ if st.session_state.step == 2:
 
         with col_f2:
             emp_opts = {
-                f"{'✅ ' if e['saved_changes'] else ''}{e['Emp ID']} — {e['Emp Name']} ({e['Shift']}) | Max Lagatar A: {e['summary']['Max_Consec_A']} | Total A: {fmt_num(e['summary']['A'])}": e
+                f"{'✅ ' if e['saved_changes'] else ''}{e['Emp ID']} — {e['Emp Name']} ({e['Shift']}) | Late: {e['summary']['Late']} | HD: {e['summary']['HD']} | Total A: {fmt_num(e['summary']['A'])}": e
                 for e in filtered_q
             }
             sel_label = st.selectbox("Employee chunein (sirf usi ka poora mahina khulega):", list(emp_opts.keys()))
@@ -512,7 +530,6 @@ if st.session_state.step == 2:
         emp = emp_opts[sel_label]
         eid = emp["Emp ID"]
 
-        # Quick action buttons
         b1, b2, b3, b4 = st.columns(4)
         if b1.button("⭐ Poora mahina Present", use_container_width=True):
             cnt = 0
@@ -548,7 +565,6 @@ if st.session_state.step == 2:
             invalidate_exports()
             st.rerun()
 
-        # Is employee ka pichla save confirmation + kya save hua
         if st.session_state.last_saved_msg:
             st.success(f"✅ {st.session_state.last_saved_msg}")
 
@@ -556,7 +572,6 @@ if st.session_state.step == 2:
             st.markdown(f"**💾 {emp['Emp Name']} ke liye abhi ye changes saved hain:**")
             st.dataframe(pd.DataFrame(emp["saved_changes"]), use_container_width=True, hide_index=True)
 
-        # Sirf SELECTED employee ka poora mahina (3-row preview + editable table)
         st.markdown(f"**📅 {emp['Emp Name']} ({emp['Emp ID']}) — Poora Mahina (3-Row View):**")
         st.dataframe(build_single_3row_df(emp, short_dates), use_container_width=True, hide_index=True)
 
@@ -605,49 +620,72 @@ if st.session_state.step == 2:
         st.rerun()
 
 # ---------------------------------------------------------
-# STEP 3: Summary List + Select One to Preview + Saved Log + Excel
+# STEP 3: Final Preview (Consolidated + Shift-Wise) & Excel
 # ---------------------------------------------------------
 if st.session_state.step == 3:
-    st.subheader(f"3️⃣ Final Preview (Sirf lagatar {int(consec_abs_limit)}+ Absent) & Excel Download")
+    st.subheader("3️⃣ Final Preview & Excel Download")
     c1, c2, c3, c4, c5 = st.columns(5)
     c1.metric("Total Staff", len(employees))
-    c2.metric(f"Lagatar {int(consec_abs_limit)}+ A", len(flagged_emps))
-    c3.metric("Total Saved Changes", len(all_saved_log))
-    c4.metric("Total HD", sum(e["summary"]["HD"] for e in employees))
-    c5.metric("Total Absent (HD=0.5)", fmt_num(sum(e["summary"]["A"] for e in employees)))
+    c2.metric("Total Late", sum(e["summary"]["Late"] for e in employees))
+    c3.metric("Total HD", sum(e["summary"]["HD"] for e in employees))
+    c4.metric("Total Absent (HD=0.5)", fmt_num(sum(e["summary"]["A"] for e in employees)))
+    c5.metric("Saved Changes", len(all_saved_log))
 
-    if flagged_emps:
-        st.markdown(f"**⚠️ Issue List — Lagatar {int(consec_abs_limit)}+ Absent wale employees:**")
-        flag_df = pd.DataFrame([
-            {
-                "Saved?": f"✅ ({len(e['saved_changes'])})" if e["saved_changes"] else "—",
-                "Emp ID": e["Emp ID"],
-                "Emp Name": e["Emp Name"],
-                "Shift": e["Shift"],
-                "Max Lagatar Absent": e["summary"]["Max_Consec_A"],
-                "Late": e["summary"]["Late"],
-                "HD (Total)": e["summary"]["HD"],
-                "Late >45m HD": e["summary"]["Late_HD"],
-                "Total Absent": fmt_num(e["summary"]["A"]),
-            }
-            for e in flagged_emps
-        ])
-        st.dataframe(flag_df, use_container_width=True, hide_index=True)
+    # Full Interactive Preview Tabs before Download
+    st.markdown("### 👀 Download se pehle Final Sheet Preview dekhein")
+    tab1, tab2, tab3 = st.tabs([
+        "📄 Consolidated Full Preview (All Staff)",
+        "📑 Shift-Wise Summary & Preview",
+        f"⚠️ Lagatar {int(consec_abs_limit)}+ Absent List ({len(flagged_emps)})",
+    ])
 
-        # Ek employee select karke uska poora mahina dekhein
-        st.markdown("**🔍 Kisi ek employee ka full month preview dekhein:**")
-        p_opts = {f"{'✅ ' if e['saved_changes'] else ''}{e['Emp ID']} — {e['Emp Name']} ({e['Shift']})": e for e in flagged_emps}
-        p_sel = st.selectbox("Preview ke liye employee chunein:", list(p_opts.keys()), key="step3_preview_sel")
-        p_emp = p_opts[p_sel]
-        st.dataframe(build_single_3row_df(p_emp, short_dates), use_container_width=True, hide_index=True)
-        if p_emp["saved_changes"]:
-            st.caption(f"**{p_emp['Emp Name']}** me ye changes saved hain:")
-            st.dataframe(pd.DataFrame(p_emp["saved_changes"]), use_container_width=True, hide_index=True)
-    else:
-        st.success(f"✅ Kisi ke bhi lagatar {int(consec_abs_limit)} ya zyada Absent nahi mile!")
+    with tab1:
+        st.caption("Ye theek wahi 3-Row format (In / Out / Status) hai jo **Consolidated Excel** me download hoga.")
+        st.dataframe(build_full_3row_preview_df(employees, short_dates), use_container_width=True, hide_index=True, height=420)
+
+    with tab2:
+        by_shift = {}
+        for e in employees:
+            by_shift.setdefault(e["Shift"], []).append(e)
+        sum_rows = []
+        for s_name, grp in sorted(by_shift.items()):
+            g = sorted(grp, key=get_seq_key)
+            sum_rows.append({
+                "Shift": s_name,
+                "Staff": len(g),
+                "Present (incl Late)": sum(x["summary"]["P"] for x in g),
+                "Late": sum(x["summary"]["Late"] for x in g),
+                "CL": sum(x["summary"]["CL"] for x in g),
+                "HD": sum(x["summary"]["HD"] for x in g),
+                "Total Absent (HD=0.5)": round(sum(x["summary"]["A"] for x in g), 1),
+            })
+        st.dataframe(pd.DataFrame(sum_rows), use_container_width=True, hide_index=True)
+
+        sel_prev_shift = st.selectbox("Kisi Shift ka 3-Row Preview dekhein:", sorted(by_shift.keys()), key="step3_shift_prev")
+        st.dataframe(build_full_3row_preview_df(sorted(by_shift[sel_prev_shift], key=get_seq_key), short_dates), use_container_width=True, hide_index=True, height=340)
+
+    with tab3:
+        if flagged_emps:
+            flag_df = pd.DataFrame([
+                {
+                    "Saved?": f"✅ ({len(e['saved_changes'])})" if e["saved_changes"] else "—",
+                    "Emp ID": e["Emp ID"],
+                    "Emp Name": e["Emp Name"],
+                    "Shift": e["Shift"],
+                    "Max Lagatar Absent": e["summary"]["Max_Consec_A"],
+                    "Late": e["summary"]["Late"],
+                    "HD (Total)": e["summary"]["HD"],
+                    "Late >45m HD": e["summary"]["Late_HD"],
+                    "Total Absent": fmt_num(e["summary"]["A"]),
+                }
+                for e in flagged_emps
+            ])
+            st.dataframe(flag_df, use_container_width=True, hide_index=True)
+        else:
+            st.success(f"✅ Kisi ke bhi lagatar {int(consec_abs_limit)} ya zyada Absent nahi mile!")
 
     if all_saved_log:
-        with st.expander(f"📋 Sabhi Saved Changes dekhein ({len(all_saved_log)} updates)", expanded=True):
+        with st.expander(f"📋 Sabhi Saved Changes dekhein ({len(all_saved_log)} updates)", expanded=False):
             st.dataframe(pd.DataFrame(all_saved_log), use_container_width=True, hide_index=True)
 
     st.markdown("---")
